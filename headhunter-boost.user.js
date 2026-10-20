@@ -150,7 +150,7 @@
         TEMPLATE_ID:  GM_getValue("templateId",  0),
         // When true, each application picks a random template from coverTemplates.
         // Requires ≥ 2 templates; UI disables the toggle when only 1 exists.
-        TMPL_RANDOM:  GM_getValue("tmplRandom",  false),
+        TMPL_RANDOM:  GM_getValue("tmplRandom",  true),
         // Fixed delay between applications. UI enforces minimum 1500 ms.
         // When randomization is on, this value is updated dynamically by
         // maybeRotateDelay() and reflects the current randomized delay.
@@ -159,10 +159,13 @@
         // When on, delay is sampled from a Gaussian distribution in
         // [RAND_MIN, RAND_MAX] and rotated every 4–7 sent responses.
         // randEnabled is a config key (never cleared by "Clear session").
-        RAND_ENABLED: GM_getValue("randEnabled", false),
-        RAND_MIN:     GM_getValue("randMin",     1500),
+        RAND_ENABLED: GM_getValue("randEnabled", true),
+        RAND_MIN:     GM_getValue("randMin",     1000),
         RAND_MAX:     GM_getValue("randMax",     5000),
-        DARK_THEME:   GM_getValue("darkTheme",   false),
+        DARK_THEME:    GM_getValue("darkTheme",    false),
+        // Sound effects — disabled by default. When enabled, a quiet tone plays
+        // when the script has no more cards to process on the page.
+        SOUND_ENABLED: GM_getValue("soundEnabled", false),
     };
 
     // Clamp saved templateId in case templates were deleted since last run.
@@ -207,7 +210,7 @@
     const clearSession = () => {
         isRunning = false; successCount = 0; complexCount = 0;
         originalSearchUrl = ""; processedIds = new Set(); appliedIds = new Set();
-        complexJobs = []; logLines = [];
+        complexJobs = []; logLines = []; clickCount = 0;
         _invalidateSkippedCache();
         persistState();
         gmSetMany({ complexJobs: "[]" });
@@ -248,6 +251,12 @@
     };
 
     const humanInteract = async (el) => {
+        // Flash tab + favicon only during actual send — not during idle loop.
+        clickCount++;
+        updateClickCounter();
+        flashTab("🔵", 1400);
+        flashFavicon(1400); // fire-and-forget async — no await, doesn't block
+
         try {
             if (Math.random() < 0.60) {
                 dbg("interact: click()");
@@ -454,68 +463,77 @@
         if (elCache._refreshMini) elCache._refreshMini();
     };
 
-    // Title flash + favicon orange dot so the user can identify the active tab.
-    // Both pulse at 1.2 s for a unified rhythm. Stopped cleanly on pause/error.
+    let origTitle = document.title, origFaviconHref = null;
+    let _faviconEl = null, _dotHref = null;
 
-    let titleTimer = null, faviconTimer = null;
-    let origTitle  = document.title, origFaviconHref = null;
+    // startTabIndicator / stopTabIndicator kept as no-ops — existing call sites
+    // remain unchanged. Real tab signalling is done per-click via flashTab().
+    const startTabIndicator = async () => {};
+    const stopTabIndicator  = () => { document.title = origTitle; };
 
-    const startTabIndicator = async () => {
-        if (!titleTimer) {
-            origTitle = document.title;
-            let flip = true;
-            titleTimer = setInterval(() => {
-                document.title = flip ? `🔵 Running | ${origTitle}` : origTitle;
-                flip = !flip;
-            }, 1200);
+    // Flashes the tab title with an emoji for durationMs, then restores.
+    // Only called during humanInteract() — tab changes only when sending.
+    const flashTab = (emoji = "🔵", durationMs = 1400) => {
+        if (!origTitle) origTitle = document.title;
+        document.title = `${emoji} ${origTitle}`;
+        setTimeout(() => { document.title = origTitle; }, durationMs);
+    };
+
+    // Builds (once) and returns the favicon data-URI with the orange dot overlay.
+    const _buildDotFavicon = async () => {
+        if (_dotHref) return _dotHref;
+        _faviconEl = document.querySelector('link[rel~="icon"]');
+        if (!_faviconEl) {
+            _faviconEl = Object.assign(document.createElement("link"), { rel: "icon" });
+            document.head.appendChild(_faviconEl);
         }
-        if (faviconTimer) return; // already running
-
-        let faviconEl = document.querySelector('link[rel~="icon"]');
-        if (!faviconEl) {
-            faviconEl = Object.assign(document.createElement("link"), { rel: "icon" });
-            document.head.appendChild(faviconEl);
-        }
-        origFaviconHref = faviconEl.href || "";
-
-        // Draw the original favicon + a small orange dot in the top-right corner.
-        // Falls back to a grey base if the image can't be loaded (CORS).
-        const dotHref = await new Promise(resolve => {
-            const cv  = Object.assign(document.createElement("canvas"), { width: 32, height: 32 });
-            const ctx = cv.getContext("2d");
-            const dot = () => {
+        origFaviconHref = _faviconEl.href || "";
+        const cv = Object.assign(document.createElement("canvas"), { width: 32, height: 32 });
+        const ctx = cv.getContext("2d");
+        await new Promise(res => {
+            const drawDot = () => {
                 ctx.fillStyle = "#ee7f2d"; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.5;
                 ctx.beginPath(); ctx.arc(25, 7, 7, 0, Math.PI * 2);
-                ctx.fill(); ctx.stroke();
-                resolve(cv.toDataURL());
+                ctx.fill(); ctx.stroke(); res();
             };
             if (origFaviconHref && !origFaviconHref.startsWith("data:")) {
                 const img = Object.assign(new Image(), { crossOrigin: "anonymous" });
-                img.onload  = () => { ctx.drawImage(img, 0, 0, 32, 32); dot(); };
-                img.onerror = () => { ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); dot(); };
+                img.onload  = () => { ctx.drawImage(img, 0, 0, 32, 32); drawDot(); };
+                img.onerror = () => { ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); drawDot(); };
                 img.src = origFaviconHref;
             } else {
-                ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); dot();
+                ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); drawDot();
             }
         });
-
-        let flip = true;
-        faviconTimer = setInterval(() => {
-            faviconEl.href = flip ? dotHref : origFaviconHref;
-            flip = !flip;
-        }, 1200);
+        _dotHref = cv.toDataURL();
+        return _dotHref;
     };
 
-    const stopTabIndicator = () => {
-        if (titleTimer) {
-            clearInterval(titleTimer); titleTimer = null;
-            document.title = origTitle;
-        }
-        if (faviconTimer) {
-            clearInterval(faviconTimer); faviconTimer = null;
-            const el = document.querySelector('link[rel~="icon"]');
-            if (el && origFaviconHref !== null) el.href = origFaviconHref;
-        }
+    // Briefly shows the orange-dot favicon during a send, then restores.
+    const flashFavicon = async (durationMs = 1400) => {
+        try {
+            const dot = await _buildDotFavicon();
+            if (!_faviconEl) return;
+            _faviconEl.href = dot;
+            setTimeout(() => { if (_faviconEl) _faviconEl.href = origFaviconHref; }, durationMs);
+        } catch (_) { /* favicon unavailable */ }
+    };
+
+    // Quiet single-tone alert. Plays only when soundEnabled AND the user is likely
+    // in another tab (the primary use-case). Off by default.
+    const playPageDoneTone = () => {
+        if (!config.SOUND_ENABLED) return;
+        try {
+            const ac = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ac.createOscillator(), g = ac.createGain();
+            osc.connect(g); g.connect(ac.destination);
+            osc.type = "sine"; osc.frequency.value = 660;
+            g.gain.setValueAtTime(0.15, ac.currentTime);
+            g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.7);
+            osc.start(); osc.stop(ac.currentTime + 0.75);
+            // Tab emoji switches to 🔊 briefly so the user knows sound fired
+            flashTab("🔊", 2500);
+        } catch (_) { /* AudioContext blocked */ }
     };
 
     // Marks processed vacancy cards: green="applied", grey="skipped", faint="seen"
@@ -585,22 +603,26 @@
                 if (card.dataset.hhb === status) return;
                 card.dataset.hhb = status;
 
-                const bg     = isApp  ? "rgba(39,174,96,0.13)"
-                             : isSkip ? "rgba(108,117,125,0.11)"
-                             :          "rgba(0,0,0,0.04)";
-                const border = isApp  ? "2px solid rgba(39,174,96,0.65)"
-                             : isSkip ? "2px solid rgba(108,117,125,0.45)"
-                             :          "none";
+                // Very subtle tints — low enough to be clearly readable over any card content.
+                const bg     = isApp  ? "rgba(39,174,96,0.06)"
+                             : isSkip ? "rgba(108,117,125,0.05)"
+                             :          "rgba(0,0,0,0.02)";
+                const border = isApp  ? "2px solid rgba(39,174,96,0.45)"
+                             : isSkip ? "2px solid rgba(108,117,125,0.30)"
+                             :          null;
 
-                // Build the full inline declaration once, append in a single write.
-                // Four separate setProperty() calls each trigger their own style
-                // mutation; cssText += does it in one operation per element.
-                const decl = `background-color:${bg}!important;` +
-                             (border !== "none" ? `outline:${border}!important;` : "") +
-                             `outline-offset:-2px!important;position:relative!important;`;
-                const paint = el => { el.style.cssText += decl; };
-                paint(card);
-                card.querySelectorAll(":scope > div, :scope > div > div").forEach(paint);
+                // setProperty("important") creates a real inline !important declaration.
+                // This is the only approach that:
+                //   (a) beats hh.ru's own inline style="" attributes set by React
+                //   (b) survives React re-renders (React only touches style properties
+                //       it owns; setProperty-inserted !important flags are preserved)
+                //   (c) does NOT stack across nested elements (we paint root only)
+                card.style.setProperty("background-color", bg, "important");
+                card.style.setProperty("position", "relative", "important");
+                if (border) {
+                    card.style.setProperty("outline", border, "important");
+                    card.style.setProperty("outline-offset", "-2px", "important");
+                }
 
                 // Badge — only for applied/skipped, not for "seen".
                 // Positioned bottom-left to avoid hh.ru's ♡ button (top-right).
@@ -678,6 +700,23 @@
         log(`   card found: ${!!card}  ` +
             `title-link: ${!!card?.querySelector('[data-qa="serp-item__title"]')}`);
         return null;
+    };
+
+    // Click counter — in-memory only, never persisted, cleared by clearSession().
+    let clickCount = 0;
+    const updateClickCounter = () => {
+        const el = document.getElementById("as-click-count");
+        if (el) el.textContent = clickCount;
+    };
+
+    // Extracts the employer/company name from a vacancy card.
+    // hh.ru selector confirmed May 2025: data-qa="vacancy-serp__vacancy-employer-name"
+    const getCompanyFromCard = (btn) => {
+        const card = btn.closest('[data-qa="vacancy-serp__vacancy"]');
+        return card?.querySelector(
+            '[data-qa="vacancy-serp__vacancy-employer-name"],' +
+            '[class*="company-name"],[class*="employer-name"]'
+        )?.innerText?.trim() || null;
     };
 
     const getJobTitleFromCard = (btn) => {
@@ -799,20 +838,34 @@
                 });
                 num.style.cssText = "color:#aaa;font-size:11px;flex-shrink:0;min-width:22px;";
 
+                const titleWrap = document.createElement("div");
+                titleWrap.style.cssText = "flex:1;min-width:0;";
+
                 const link = Object.assign(document.createElement("a"), {
                     href:        job.url || "#",
                     target:      "_blank",
                     textContent: job.title || job.id || "Unknown",
                     title:       job.url || ""
                 });
-                link.style.cssText = "color:#ee7f2d;font-size:13px;text-decoration:none;flex:1;";
+                link.style.cssText =
+                    "color:#ee7f2d;font-size:13px;text-decoration:none;" +
+                    "display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+
+                titleWrap.appendChild(link);
+                if (job.company) {
+                    const co = Object.assign(document.createElement("span"), {
+                        textContent: job.company
+                    });
+                    co.style.cssText = "color:#999;font-size:11px;display:block;";
+                    titleWrap.appendChild(co);
+                }
 
                 const timeEl = Object.assign(document.createElement("span"), {
                     textContent: job.time ? new Date(job.time).toLocaleTimeString() : ""
                 });
                 timeEl.style.cssText = "color:#aaa;font-size:11px;flex-shrink:0;";
 
-                row.append(num, link, timeEl);
+                row.append(num, titleWrap, timeEl);
                 bodyEl.appendChild(row);
             });
         };
@@ -1228,14 +1281,18 @@
                 <!-- Live log ────────────────────────────────────────────── -->
                 <div>
                     <div style="display:flex;align-items:center;
-                        justify-content:space-between;margin-bottom:4px;">
+                        justify-content:space-between;margin-bottom:4px;gap:6px;">
                         <span id="as-log-header"
-                            style="font-size:13px;color:#555;cursor:pointer;user-select:none;">
+                            style="font-size:13px;color:#555;cursor:pointer;user-select:none;flex-shrink:0;">
                             ▼ Live Log
+                        </span>
+                        <span style="font-size:11px;color:#999;flex:1;text-align:center;"
+                            title="Total clicks made this session (cleared with session)">
+                            🖱 <b id="as-click-count">0</b> clicks
                         </span>
                         <button id="as-copy-btn"
                             style="padding:3px 9px;font-size:12px;background:#f0f0f0;
-                            border:1px solid #ccc;border-radius:4px;cursor:pointer;">
+                            border:1px solid #ccc;border-radius:4px;cursor:pointer;flex-shrink:0;">
                             📋 Copy
                         </button>
                     </div>
@@ -1589,27 +1646,36 @@
         bodyEl.style.cssText = "padding:16px 24px;overflow-y:auto;flex:1;";
         bodyEl.innerHTML = `
             <!-- ── Resumes ──────────────────────────────────────────────────── -->
-            <div style="display:flex;justify-content:space-between;align-items:center;
-                margin-bottom:4px;">
-                <label style="font-size:13px;font-weight:bold;">Resumes</label>
-                <button id="as-add-resume"
-                    style="padding:3px 10px;background:#ee7f2d;color:white;border:none;
-                    border-radius:4px;cursor:pointer;font-size:12px;font-weight:bold;">
-                    + Add
-                </button>
+            <div style="border:1px solid #e0e0e0;border-radius:8px;margin-bottom:16px;overflow:hidden;">
+                <!-- Collapsible header: click to expand/collapse the resume list -->
+                <div id="as-resume-hdr"
+                    style="display:flex;justify-content:space-between;align-items:center;
+                    padding:9px 12px;cursor:pointer;background:#fafafa;user-select:none;">
+                    <div>
+                        <span style="font-size:13px;font-weight:bold;">Resumes</span>
+                        <span id="as-resume-summary"
+                            style="font-size:11px;color:#888;margin-left:8px;"></span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        <button id="as-add-resume"
+                            style="padding:3px 10px;background:#ee7f2d;color:white;border:none;
+                            border-radius:4px;cursor:pointer;font-size:12px;font-weight:bold;">
+                            + Add
+                        </button>
+                        <span id="as-resume-arrow" style="font-size:12px;color:#888;">▲</span>
+                    </div>
+                </div>
+                <!-- Collapsible body -->
+                <div id="as-resume-body" style="padding:10px 12px 12px;">
+                    <div style="font-size:11px;color:#888;margin-bottom:8px;line-height:1.5;">
+                        Up to 5 resumes · select active with radio button.<br>
+                        ID = code after <span style="font-family:monospace;">hh.ru/resume/</span>
+                        · label auto-fetched on save ·
+                        <span style="color:#c0392b;font-weight:bold;">survive Clear session</span>
+                    </div>
+                    <div id="as-resume-list"></div>
+                </div>
             </div>
-            <div style="font-size:11px;color:#888;margin-bottom:8px;line-height:1.5;">
-                Up to 5 resumes. Select the active one with the radio button.<br>
-                ID = the long code in your resume URL:
-                <span style="font-family:monospace;color:#555;">
-                    hh.ru/resume/<b>ab12cd34ef56…</b>
-                </span><br>
-                Label is fetched automatically from hh.ru when you save (requires login).
-                <span style="color:#c0392b;font-weight:bold;">
-                    ⚠ Resumes survive "Clear session".
-                </span>
-            </div>
-            <div id="as-resume-list" style="margin-bottom:16px;"></div>
 
             <div id="as-delay-section" style="display:${config.RAND_ENABLED ? "none" : "block"}">
                 <label style="font-size:13px;font-weight:bold;">Delay between responses (ms)</label>
@@ -1716,6 +1782,13 @@
                 title="Toggle dark / light theme">
                 ${config.DARK_THEME ? "☀️" : "🌙"}
             </button>
+            <button id="as-sound-btn"
+                style="padding:12px 14px;background:${config.SOUND_ENABLED ? "#f0fff4" : "#f0f0f0"};
+                border:1px solid ${config.SOUND_ENABLED ? "#c3e6cb" : "#ccc"};
+                border-radius:6px;cursor:pointer;font-size:14px;white-space:nowrap;"
+                title="Toggle sound effects (plays when page done)">
+                ${config.SOUND_ENABLED ? "🔊" : "🔇"}
+            </button>
             <button id="as-save-set"
                 style="flex:1;padding:12px;background:#ee7f2d;color:white;border:none;
                 border-radius:6px;font-weight:bold;cursor:pointer;font-size:14px;">
@@ -1730,11 +1803,20 @@
         dialog.append(hdr, bodyEl, footer);
         document.body.append(overlay, dialog);
 
-        // Theme toggle — takes effect immediately, independent of Save/Cancel.
+        // Theme toggle — immediate, independent of Save/Cancel.
         dialog.querySelector("#as-theme-btn").onclick = function() {
             const dark = !config.DARK_THEME;
             applyTheme(dark);
             this.textContent = dark ? "☀️" : "🌙";
+        };
+
+        // Sound toggle — immediate, independent of Save/Cancel.
+        dialog.querySelector("#as-sound-btn").onclick = function() {
+            config.SOUND_ENABLED = !config.SOUND_ENABLED;
+            gmSetMany({ soundEnabled: config.SOUND_ENABLED });
+            this.textContent = config.SOUND_ENABLED ? "🔊" : "🔇";
+            this.style.background    = config.SOUND_ENABLED ? "#f0fff4" : "#f0f0f0";
+            this.style.borderColor   = config.SOUND_ENABLED ? "#c3e6cb" : "#ccc";
         };
 
         // Working copies scoped to this dialog session.
@@ -1756,7 +1838,32 @@
         const getActive = () => editActiveIdx;
         const setActive = v  => { editActiveIdx = v; };
 
-        const resumeListEl = dialog.querySelector("#as-resume-list");
+        const resumeListEl  = dialog.querySelector("#as-resume-list");
+        const resumeBody    = dialog.querySelector("#as-resume-body");
+        const resumeHdr     = dialog.querySelector("#as-resume-hdr");
+        const resumeArrow   = dialog.querySelector("#as-resume-arrow");
+        const resumeSummary = dialog.querySelector("#as-resume-summary");
+
+        // Collapse by default when resumes are already configured — saves space.
+        // Expand when no resumes set (user needs to add one).
+        let resumeCollapsed = editResumes.length > 0;
+        const updateResumeSection = () => {
+            resumeBody.style.display    = resumeCollapsed ? "none" : "block";
+            resumeArrow.textContent     = resumeCollapsed ? "▼" : "▲";
+            const active = editResumes[editActiveIdx];
+            resumeSummary.textContent   = resumeCollapsed && active
+                ? (active.label || active.id.slice(0, 18) + "…")
+                : "";
+        };
+        updateResumeSection();
+
+        resumeHdr.addEventListener("click", (e) => {
+            // Don't collapse when clicking the + Add button
+            if (e.target.closest("#as-add-resume")) return;
+            resumeCollapsed = !resumeCollapsed;
+            updateResumeSection();
+        });
+
         buildResumeList(resumeListEl, editResumes, getActive, setActive);
 
         const addResumeBtn = dialog.querySelector("#as-add-resume");
@@ -1768,10 +1875,11 @@
 
         addResumeBtn.addEventListener("click", () => {
             if (editResumes.length >= 5) return;
+            resumeCollapsed = false; // expand when adding
             editResumes.push({ id: "", label: "" });
             buildResumeList(resumeListEl, editResumes, getActive, setActive);
             refreshAddResumeBtn();
-            // Focus the new ID input so the user can paste immediately
+            updateResumeSection();
             const inputs = resumeListEl.querySelectorAll("input[placeholder*='Resume ID']");
             inputs[inputs.length - 1]?.focus();
         });
@@ -2069,11 +2177,11 @@
                         applyVisitedStyles(); // immediately dim this card // null-safe
                         complexCount++;
                         pushComplexJob({
-                            id:    finalId,
-                            title: jobTitle,
-                            // Prefer the canonical vacancy URL; fall back to redirect URL.
-                            url:   finalId ? `https://hh.ru/vacancy/${finalId}` : complexUrl,
-                            time:  Date.now()
+                            id:      finalId,
+                            title:   jobTitle,
+                            company: getCompanyFromCard(btn),
+                            url:     finalId ? `https://hh.ru/vacancy/${finalId}` : complexUrl,
+                            time:    Date.now()
                         });
                         persistState();   // covers processedIds + complexCount
                         updateCounters();
@@ -2183,12 +2291,15 @@
                     await sleep(config.DELAY_MS);
                 } // end for toProcess
 
-                // After a successful SPA back-nav we skip the inter-pass pause
-                // because we already waited inside the complex-job branch.
                 if (didComplexSkip) continue;
 
-                // Random inter-pass pause (500–900 ms) before re-querying buttons.
-                // Handles lazy-loaded cards and breaks any fixed timing pattern.
+                // Page done — all cards either processed or none found.
+                // Play tone + switch tab to 🔊 so the user in another tab gets alerted.
+                if (!didComplexSkip && toProcess.length === 0) {
+                    log("✅ Page complete — no new cards to process");
+                    playPageDoneTone(); // no-op when soundEnabled=false
+                }
+
                 await sleep(_randInt(500, 900));
             } // end while
 
