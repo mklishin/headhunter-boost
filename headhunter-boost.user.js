@@ -2,7 +2,7 @@
 // @name         HeadHunter Boost
 // @name:ru      HeadHunter Boost
 // @namespace    https://github.com/mklishin/headhunter-boost
-// @version      6.4
+// @version      6.5
 // @description  Автоматическая отправка откликов на hh.ru — шаблоны писем, пропуск сложных вакансий, человекоподобное поведение
 // @description:ru  Автоматическая отправка откликов на hh.ru — шаблоны писем, пропуск сложных вакансий, человекоподобное поведение
 // @description:en  Auto-apply to jobs on hh.ru — cover letter templates, smart skipping, human-like interaction
@@ -59,7 +59,7 @@
     })();
     // ─────────────────────────────────────────────────────────────────────────
 
-    const VERSION = "6.4";
+    const VERSION = "6.5";
     const BRAND   = "HeadHunter Boost";
 
     // Shared regex for extracting numeric vacancy IDs from hh.ru URLs.
@@ -183,11 +183,14 @@
     let originalSearchUrl = GM_getValue("originalSearchUrl", "");
     // processedIds: union of applied + skipped + already-applied. Used to
     // avoid re-clicking. NOT used for badge display (too broad).
-    let processedIds = new Set(gmJSON("processedIds", []));
+    // asArr: a corrupted stored value (number/object) must never reach new Set()
+    // or .some(); that threw at load and silently killed the whole script.
+    const asArr = v => (Array.isArray(v) ? v : []);
+    let processedIds = new Set(asArr(gmJSON("processedIds", [])));
     // appliedIds: ONLY vacancies where submitBtn.click() actually fired.
     // Used for the "✓ Отклик" badge — accurate, no false positives.
-    let appliedIds   = new Set(gmJSON("appliedIds", []));
-    let complexJobs  = gmJSON("complexJobs", []);
+    let appliedIds   = new Set(asArr(gmJSON("appliedIds", [])));
+    let complexJobs  = asArr(gmJSON("complexJobs", []));
 
     // dbg(): console-only verbose trace. Never shown in the panel log.
     // Use for per-step timing, interaction method, DOM probe results — anything
@@ -329,6 +332,7 @@
                 gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.38);
                 osc.start(ctx.currentTime + t);
                 osc.stop(ctx.currentTime + t + 0.4);
+                if (t === 0.9) osc.onended = () => ctx.close().catch(() => {});
             });
         } catch (_) { /* AudioContext blocked — silent fallback */ }
     };
@@ -463,103 +467,113 @@
         if (elCache._refreshMini) elCache._refreshMini();
     };
 
-    let origTitle = document.title, origFaviconHref = null;
-    let _faviconEl = null, _dotHref = null;
-
-    // startTabIndicator / stopTabIndicator kept as no-ops — existing call sites
-    // remain unchanged. Real tab signalling is done per-click via flashTab().
+    // startTabIndicator / stopTabIndicator kept as no-ops so existing call sites
+    // stay unchanged. Real signalling is per-click via flashTab()/flashFavicon().
     const startTabIndicator = async () => {};
-    const stopTabIndicator  = () => { document.title = origTitle; };
 
-    // Flashes the tab title with an emoji for durationMs, then restores.
-    // Only called during humanInteract() — tab changes only when sending.
+    // Strips our own emoji prefix, so the "real" title is always derived from
+    // document.title at the moment of use. hh.ru is a SPA and rewrites the title
+    // on navigation — a title cached at load time would restore a stale value.
+    const _EMOJI_PREFIX = /^(?:🔵|🔊) /;
+    const _baseTitle    = () => document.title.replace(_EMOJI_PREFIX, "");
+    const stopTabIndicator = () => { document.title = _baseTitle(); };
+
+    // Flashes an emoji prefix on the tab title, then removes it. A single shared
+    // timer means overlapping flashes extend the window instead of one flash's
+    // timeout clearing the next flash early.
+    let _titleTimer = null;
     const flashTab = (emoji = "🔵", durationMs = 1400) => {
-        if (!origTitle) origTitle = document.title;
-        document.title = `${emoji} ${origTitle}`;
-        setTimeout(() => { document.title = origTitle; }, durationMs);
+        document.title = `${emoji} ${_baseTitle()}`;
+        clearTimeout(_titleTimer);
+        _titleTimer = setTimeout(() => { document.title = _baseTitle(); }, durationMs);
     };
 
-    // Builds (once) and returns the favicon data-URI with the orange dot overlay.
-    const _buildDotFavicon = async () => {
-        if (_dotHref) return _dotHref;
-        _faviconEl = document.querySelector('link[rel~="icon"]');
-        if (!_faviconEl) {
-            _faviconEl = Object.assign(document.createElement("link"), { rel: "icon" });
-            document.head.appendChild(_faviconEl);
+    // Favicon with an orange dot, built once. On any failure (tainted canvas, no
+    // icon) _dotFailed latches so we never repeat the canvas work on every click.
+    let _dotHref = null, _dotFailed = false, _favTimer = null;
+    const _faviconLink = () => {
+        let el = document.querySelector('link[rel~="icon"]');
+        if (!el) {
+            el = Object.assign(document.createElement("link"), { rel: "icon" });
+            document.head.appendChild(el);
         }
-        origFaviconHref = _faviconEl.href || "";
-        const cv = Object.assign(document.createElement("canvas"), { width: 32, height: 32 });
+        return el;
+    };
+    const _buildDotFavicon = async () => {
+        const cv  = Object.assign(document.createElement("canvas"), { width: 32, height: 32 });
         const ctx = cv.getContext("2d");
+        const src = _faviconLink().href || "";
         await new Promise(res => {
-            const drawDot = () => {
-                ctx.fillStyle = "#ee7f2d"; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.5;
-                ctx.beginPath(); ctx.arc(25, 7, 7, 0, Math.PI * 2);
-                ctx.fill(); ctx.stroke(); res();
-            };
-            if (origFaviconHref && !origFaviconHref.startsWith("data:")) {
-                const img = Object.assign(new Image(), { crossOrigin: "anonymous" });
-                img.onload  = () => { ctx.drawImage(img, 0, 0, 32, 32); drawDot(); };
-                img.onerror = () => { ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); drawDot(); };
-                img.src = origFaviconHref;
-            } else {
-                ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); drawDot();
-            }
+            if (!src || src.startsWith("data:")) { ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); return res(); }
+            const img = Object.assign(new Image(), { crossOrigin: "anonymous" });
+            img.onload  = () => { ctx.drawImage(img, 0, 0, 32, 32); res(); };
+            img.onerror = () => { ctx.fillStyle = "#777"; ctx.fillRect(0, 0, 32, 32); res(); };
+            img.src = src;
         });
-        _dotHref = cv.toDataURL();
-        return _dotHref;
+        ctx.fillStyle = "#ee7f2d"; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(25, 7, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        return cv.toDataURL(); // throws SecurityError if the canvas was tainted
     };
-
-    // Briefly shows the orange-dot favicon during a send, then restores.
     const flashFavicon = async (durationMs = 1400) => {
+        if (_dotFailed) return;
         try {
-            const dot = await _buildDotFavicon();
-            if (!_faviconEl) return;
-            _faviconEl.href = dot;
-            setTimeout(() => { if (_faviconEl) _faviconEl.href = origFaviconHref; }, durationMs);
-        } catch (_) { /* favicon unavailable */ }
+            const el = _faviconLink();
+            // Remember the real icon only when we are not already showing the dot.
+            if (el.href !== _dotHref) el._hbOrig = el.href;
+            if (!_dotHref) _dotHref = await _buildDotFavicon();
+            el.href = _dotHref;
+            clearTimeout(_favTimer);
+            _favTimer = setTimeout(() => { if (el._hbOrig) el.href = el._hbOrig; }, durationMs);
+        } catch (_) { _dotFailed = true; }
     };
 
-    // Quiet single-tone alert. Plays only when soundEnabled AND the user is likely
-    // in another tab (the primary use-case). Off by default.
+    // Quiet single tone, off by default. The AudioContext is closed when the
+    // tone ends so repeated page completions don't leak audio contexts
+    // (browsers cap how many can exist at once).
     const playPageDoneTone = () => {
         if (!config.SOUND_ENABLED) return;
         try {
-            const ac = new (window.AudioContext || window.webkitAudioContext)();
+            const ac  = new (window.AudioContext || window.webkitAudioContext)();
             const osc = ac.createOscillator(), g = ac.createGain();
             osc.connect(g); g.connect(ac.destination);
             osc.type = "sine"; osc.frequency.value = 660;
             g.gain.setValueAtTime(0.15, ac.currentTime);
             g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.7);
+            osc.onended = () => ac.close().catch(() => {});
             osc.start(); osc.stop(ac.currentTime + 0.75);
-            // Tab emoji switches to 🔊 briefly so the user knows sound fired
-            flashTab("🔊", 2500);
+            flashTab("🔊", 2500); // speaker emoji replaces the click emoji while sound plays
         } catch (_) { /* AudioContext blocked */ }
     };
 
-    // Marks processed vacancy cards: green="applied", grey="skipped", faint="seen"
-    // (touched but no submit fired). Re-applied on each vacancy and via the
-    // MutationObserver below for lazy-loaded cards.
+    // Marks processed vacancy cards with a thin outline + corner badge:
+    // green="applied", grey="skipped". Cards are never filled/tinted. Re-applied
+    // on each vacancy and via the MutationObserver below for lazy-loaded cards.
 
     const _injectVisitedCSS = () => {
         if (document.getElementById("as-visited-css")) return;
         const s = document.createElement("style");
         s.id = "as-visited-css";
         s.textContent = `
+            /* Small corner label — never a fill. All four edges are pinned
+               explicitly: previously top/right (stylesheet) combined with
+               bottom/left (inline) stretched the badge over the whole card. */
             .as-visited-badge {
-                position: absolute;
-                top: 8px; right: 10px;
-                font-size: 10px; font-weight: 700;
-                padding: 2px 7px; border-radius: 20px;
-                font-family: system-ui, sans-serif;
+                position: absolute !important;
+                top: auto !important; right: auto !important;
+                bottom: 10px !important; left: 10px !important;
+                width: auto !important; height: auto !important;
+                max-width: calc(100% - 20px);
+                box-sizing: border-box;
+                background: transparent !important;
+                border: 1px solid currentColor;
+                border-radius: 20px;
+                padding: 1px 7px;
+                font: 700 10px/1.6 system-ui, sans-serif;
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
                 pointer-events: none; z-index: 9999;
-                white-space: nowrap; line-height: 1.6;
             }
-            .as-visited-badge.applied {
-                background: #27ae60; color: #fff;
-            }
-            .as-visited-badge.skipped {
-                background: #868e96; color: #fff;
-            }
+            .as-visited-badge.applied { color: #1e9e55; }
+            .as-visited-badge.skipped { color: #7a828a; }
         `;
         document.head.appendChild(s);
     };
@@ -572,12 +586,9 @@
             _visitedPending = false;
             const skipped = _getSkippedSet();
 
-            // Try both known card selectors — hh.ru changes markup periodically.
-            // root defaults to document but the MutationObserver passes its own
-            // container so we don't re-scan the entire page on every micro-mutation.
-            const cards = root.querySelectorAll(
-                '[data-qa="vacancy-serp__vacancy"], [class*="serp-item"][class*="vacancy"]'
-            );
+            // Single confirmed selector only — the compound [class*=] fallback
+            // was O(n²) and matched non-root inner elements causing duplicate paint.
+            const cards = root.querySelectorAll('[data-qa="vacancy-serp__vacancy"]');
 
             cards.forEach(card => {
                 const link = card.querySelector('[data-qa="serp-item__title"]') ||
@@ -586,80 +597,61 @@
                 if (!m) return;
 
                 const vid = m[1];
-
-                // Gate first: most cards on any given page are untouched, so
-                // this single Set lookup rejects them before we do any further
-                // membership checks below.
                 if (!processedIds.has(vid)) return;
 
                 const isApp  = appliedIds.has(vid);
                 const isSkip = skipped.has(vid);
 
-                // Three visual states:
-                //   applied — submitBtn actually clicked       → green outline + badge
-                //   skipped — complex job, navigated away      → grey outline + badge
-                //   seen    — processed but no submit fired    → faint tint, no badge
-                const status = isApp ? "applied" : isSkip ? "skipped" : "seen";
-                if (card.dataset.hhb === status) return;
+                // "seen" (processed, no submit, not skipped) gets no visual mark.
+                // No card is ever filled — only applied/skipped get a thin outline
+                // and a corner badge, so card content is never covered or tinted.
+                if (!isApp && !isSkip) return;
+
+                const status = isApp ? "applied" : "skipped";
+
+                // Already marked and the badge is still in the DOM — nothing to do.
+                // (React can drop our badge/attribute on re-render; re-mark if so.)
+                if (card.dataset.hhb === status && card.querySelector(".as-visited-badge")) return;
                 card.dataset.hhb = status;
 
-                // Very subtle tints — low enough to be clearly readable over any card content.
-                const bg     = isApp  ? "rgba(39,174,96,0.06)"
-                             : isSkip ? "rgba(108,117,125,0.05)"
-                             :          "rgba(0,0,0,0.02)";
-                const border = isApp  ? "2px solid rgba(39,174,96,0.45)"
-                             : isSkip ? "2px solid rgba(108,117,125,0.30)"
-                             :          null;
+                // Outline only — no background-color anywhere. setProperty with
+                // "important" beats hh.ru's own inline styles; painted on the card
+                // root only, never on nested elements.
+                card.style.setProperty("outline",
+                    isApp ? "2px solid rgba(39,174,96,0.55)" : "2px solid rgba(108,117,125,0.40)",
+                    "important");
+                card.style.setProperty("outline-offset", "-2px", "important");
+                card.style.setProperty("position", "relative", "important"); // anchors the badge
 
-                // setProperty("important") creates a real inline !important declaration.
-                // This is the only approach that:
-                //   (a) beats hh.ru's own inline style="" attributes set by React
-                //   (b) survives React re-renders (React only touches style properties
-                //       it owns; setProperty-inserted !important flags are preserved)
-                //   (c) does NOT stack across nested elements (we paint root only)
-                card.style.setProperty("background-color", bg, "important");
-                card.style.setProperty("position", "relative", "important");
-                if (border) {
-                    card.style.setProperty("outline", border, "important");
-                    card.style.setProperty("outline-offset", "-2px", "important");
-                }
-
-                // Badge — only for applied/skipped, not for "seen".
-                // Positioned bottom-left to avoid hh.ru's ♡ button (top-right).
+                // Badge — bottom-left to avoid hh.ru's ♡ favourite button (top-right).
                 card.querySelector(".as-visited-badge")?.remove();
-                if (isApp || isSkip) {
-                    const badge       = document.createElement("div");
-                    badge.className   = `as-visited-badge ${status}`;
-                    badge.textContent = isApp ? "✓ Отклик" : "⏩ Пропущено";
-                    badge.style.cssText = "position:absolute;bottom:10px;left:10px;" +
-                                          "z-index:9999;pointer-events:none;";
-                    const host = card.querySelector('[class*="vacancy-card"], :scope > div') || card;
-                    host.style.setProperty("position", "relative", "important");
-                    host.appendChild(badge);
-                }
+                const badge = document.createElement("div");
+                badge.className   = `as-visited-badge ${status}`;
+                badge.textContent = isApp ? "✓ Отклик" : "⏩ Пропущено";
+                card.appendChild(badge);
             });
         });
     };
 
-    // Throttled MutationObserver — subtree:true catches lazy-loaded cards anywhere
-    // in the list; throttle prevents RAF-storm on hh.ru's frequent micro-mutations
     let _visitedObserver = null;
     let _visitedThrottle = null;
     const setupVisitedObserver = () => {
         if (_visitedObserver) return;
+        // Use the confirmed vacancy list root; fall back to body only if needed.
+        // Avoid [class*="serp"] — too broad, matches nav/header/footer elements.
         const target =
             document.querySelector('[data-qa="vacancy-serp-list"]') ||
-            document.querySelector('[class*="serp"]') ||
+            document.querySelector('[data-qa="vacancy-search-results"]') ||
             document.body;
         _visitedObserver = new MutationObserver(() => {
             if (_visitedThrottle) return;
             _visitedThrottle = setTimeout(() => {
                 _visitedThrottle = null;
-                // Scope to `target` — avoids re-querying the entire document
-                // when new cards only ever appear inside this container.
                 applyVisitedStyles(target);
             }, 400);
         });
+        // subtree:true needed to catch lazy-loaded cards deep in the list,
+        // but the 400ms throttle prevents it from becoming expensive.
         _visitedObserver.observe(target, { childList: true, subtree: true });
     };
 
@@ -716,7 +708,7 @@
         return card?.querySelector(
             '[data-qa="vacancy-serp__vacancy-employer-name"],' +
             '[class*="company-name"],[class*="employer-name"]'
-        )?.innerText?.trim() || null;
+        )?.textContent?.trim() || null;
     };
 
     const getJobTitleFromCard = (btn) => {
@@ -726,8 +718,8 @@
             return null;
         }
         const title =
-            card.querySelector('[data-qa="serp-item__title-text"]')?.innerText?.trim() ||
-            card.querySelector('[data-qa="serp-item__title"]')?.innerText?.trim() ||
+            card.querySelector('[data-qa="serp-item__title-text"]')?.textContent?.trim() ||
+            card.querySelector('[data-qa="serp-item__title"]')?.textContent?.trim() ||
             null;
         if (!title) {
             log(`⚠️ getJobTitleFromCard: title selectors returned nothing`);
@@ -1040,20 +1032,55 @@
         dbg(`theme → ${dark ? "dark" : "light"}`);
     };
 
+    // Keeps a left/top-positioned panel fully inside the viewport. Panels still
+    // anchored to the default bottom-right corner (left:auto) are always visible.
+    const clampPanel = (panel) => {
+        if (!panel || !panel.style.left || panel.style.left === "auto") return;
+        const vw = document.documentElement.clientWidth  || innerWidth;
+        const vh = document.documentElement.clientHeight || innerHeight;
+        // Exact (fractional) size, rounded up — offsetWidth rounds down and could
+        // leave the panel overhanging the edge by a sub-pixel.
+        const r  = panel.getBoundingClientRect();
+        const w  = Math.ceil(r.width), h = Math.ceil(r.height);
+        const l  = Math.min(Math.max(0, parseFloat(panel.style.left) || 0), Math.max(0, vw - w));
+        const t  = Math.min(Math.max(0, parseFloat(panel.style.top)  || 0), Math.max(0, vh - h));
+        panel.style.left = `${l}px`; panel.style.top = `${t}px`;
+    };
+    // One global resize listener (not per panel — the panel can be re-created).
+    let _resizeBound = false, _resizeRaf = 0;
+    const bindResizeClamp = () => {
+        if (_resizeBound) return;
+        _resizeBound = true;
+        window.addEventListener("resize", () => {
+            if (_resizeRaf) return;
+            _resizeRaf = requestAnimationFrame(() => {
+                _resizeRaf = 0;
+                clampPanel(document.getElementById("as-panel"));
+            });
+        }, { passive: true });
+    };
+
     const setupDrag = (panel) => {
         const handle   = document.getElementById("as-drag-handle");
         const resetBtn = document.getElementById("as-reset-pos");
         if (!handle) return;
 
-        // Restore saved position
+        // Restore saved position. The stored coordinates may come from a bigger
+        // window or another monitor, so they are validated and clamped to the
+        // current viewport — otherwise the panel loads off-screen and looks like
+        // it never started.
         const saved = GM_getValue("panelPos", "");
         if (saved) {
             try {
                 const { left, top } = JSON.parse(saved);
-                panel.style.right = "auto"; panel.style.bottom = "auto";
-                panel.style.left  = left;   panel.style.top    = top;
+                if (Number.isFinite(parseFloat(left)) && Number.isFinite(parseFloat(top))) {
+                    panel.style.right = "auto"; panel.style.bottom = "auto";
+                    panel.style.left  = left;   panel.style.top    = top;
+                    clampPanel(panel);
+                }
             } catch (_) { /* malformed — keep default bottom-right */ }
         }
+        bindResizeClamp();
 
         let dragging = false, ox = 0, oy = 0;
 
@@ -1146,6 +1173,7 @@
                 panel.style.padding                 = "16px";
             }
             gmSetMany({ panelCollapsed: collapsed });
+            clampPanel(panel);
         };
 
         // Expose a refresh helper for updateCounters so the mini label stays current
@@ -2355,18 +2383,43 @@
     // Multiple retries handle hh.ru's deferred React hydration that can push
     // body population past document-end.
 
+    // Last-resort visible signal. Built only with createElement/textContent (no
+    // innerHTML) so it works even if panel creation failed for markup reasons.
+    let _initFails = 0, _lastInitErr = null;
+    const showInitFailure = (err) => {
+        if (document.getElementById("as-panel") || document.getElementById("as-init-fail") || !document.body) return;
+        const b = document.createElement("div");
+        b.id = "as-init-fail";
+        b.textContent = `⚠ ${BRAND}: panel failed to start — click to copy error`;
+        b.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147483647;" +
+            "background:#d9534f;color:#fff;font:12px system-ui,sans-serif;padding:7px 12px;" +
+            "border-radius:6px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);";
+        b.onclick = () => {
+            const txt = `${BRAND} v${VERSION}\n${location.href}\n${(err && (err.stack || err.message)) || err}`;
+            (navigator.clipboard?.writeText(txt) || Promise.reject()).then(
+                () => { b.textContent = "✓ Error copied"; }, () => { b.textContent = "Copy failed — see console"; });
+        };
+        document.body.appendChild(b);
+    };
+
     const init = () => {
         if (document.getElementById("as-panel")) return;
+        if (!document.body) return;          // nothing to attach to yet; the watcher below retries
+        if (_initFails >= 5) return;         // stop hammering a deterministic failure
         const step = (name, fn) => {
-            try { fn(); }
+            try { fn(); return true; }
             catch (e) {
                 // Always write to console — elCache.log may not exist yet
                 console.error(`[${BRAND}] Init failed [${name}]:`, e);
                 log(`❌ Init [${name}]: ${e.message}`);
+                _lastInitErr = e;
+                return false;
             }
         };
-        step("injectThemeCSS",   _injectThemeCSS);
-        step("createPanel",      createPanel);
+        step("injectThemeCSS", _injectThemeCSS);
+        if (!step("createPanel", createPanel)) { _initFails++; return; }
+        _initFails = 0;
+        document.getElementById("as-init-fail")?.remove();
         step("injectVisitedCSS", _injectVisitedCSS);
         setTimeout(() => {
             step("applyVisitedStyles",   applyVisitedStyles);
@@ -2378,13 +2431,23 @@
     setTimeout(init, 800);
     setTimeout(init, 2500);
     setTimeout(init, 5000);
+    // Final check: if there is still no panel, say so instead of failing silently.
+    setTimeout(() => {
+        if (!document.getElementById("as-panel"))
+            showInitFailure(_lastInitErr || new Error("Panel missing 6s after load (no error was thrown)"));
+    }, 6000);
 
-    // Watch for panel removal — hh.ru's React will tear down body on SPA
-    // navigation. Never disconnect: if the panel is removed after all timeouts
-    // have run, this observer is the only thing that brings it back.
+    // Watches both <html> (catches the whole <body> being replaced, which would
+    // otherwise leave an observer attached to a detached node) and <body>.
+    // Never disconnected: if hh.ru removes the panel later, this restores it.
     const obs = new MutationObserver(() => {
         if (!document.getElementById("as-panel")) init();
+        attachWatch(); // re-attach in case <body> was swapped
     });
-    obs.observe(document.body, { childList: true, subtree: false });
+    const attachWatch = () => {
+        obs.observe(document.documentElement, { childList: true });
+        if (document.body) obs.observe(document.body, { childList: true });
+    };
+    attachWatch();
 
 })();
